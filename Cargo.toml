@@ -1,0 +1,31 @@
+[package]
+name = "dry4ts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+authors = ["sustinbebustin"]
+description = "Structural duplicate-code finder for TypeScript and TSX."
+repository = "https://github.com/sustinbebustin/dry4ts"
+homepage = "https://github.com/sustinbebustin/dry4ts"
+
+[[bin]]
+name = "dry4ts"
+path = "src/main.rs"
+
+[dependencies]
+oxc_allocator = "0.133.0"
+oxc_ast = "0.133.0"
+oxc_ast_visit = "0.133.0"
+oxc_parser = { version = "0.133.0", default-features = false }
+oxc_span = "0.133.0"
+oxc_syntax = "0.133.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+thiserror = "2.0.18"
+
+[dev-dependencies]
+proptest = "1.11.0"
+
+[profile.release]
+strip = "symbols"

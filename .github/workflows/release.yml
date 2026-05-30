@@ -1,0 +1,137 @@
+name: release
+
+# Builds the dry4ts binary for every target, packs the platform packages, and
+# publishes them to npm. Standalone-binary distribution model (not napi):
+# a small launcher package resolves the matching prebuilt binary at runtime.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    name: build ${{ matrix.code-target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            code-target: linux-x64-gnu
+          - runner: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            code-target: linux-arm64-gnu
+          - runner: macos-latest
+            target: x86_64-apple-darwin
+            code-target: darwin-x64
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+            code-target: darwin-arm64
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            code-target: win32-x64-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup target add ${{ matrix.target }}
+
+      # Build aarch64 Linux via cross so it links against an old glibc and runs
+      # on a wide range of systems; other targets build natively.
+      - name: Install cross
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: cargo install cross --locked
+
+      # The release profile already sets `strip = "symbols"`, so no RUSTFLAGS
+      # override is needed; passing one would rebuild dependencies separately
+      # from the cached `cargo build` for no benefit.
+      - name: Build (cross)
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: cross build -p dry4ts --release --target ${{ matrix.target }}
+
+      - name: Build (native)
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        run: cargo build -p dry4ts --release --target ${{ matrix.target }}
+
+      - name: Stage artifact (unix)
+        if: matrix.runner != 'windows-latest'
+        run: |
+          cp "target/${{ matrix.target }}/release/dry4ts" "dry4ts-${{ matrix.code-target }}"
+
+      - name: Stage artifact (windows)
+        if: matrix.runner == 'windows-latest'
+        run: |
+          copy "target\${{ matrix.target }}\release\dry4ts.exe" "dry4ts-${{ matrix.code-target }}.exe"
+
+      # Smoke-test the freshly built artifact before publish. The aarch64 Linux
+      # binary is cross-built and cannot run on the x64 runner, so skip it; the
+      # launcher resolves it via DRY4TS_BINARY at runtime on real hardware.
+      - name: Smoke test artifact (unix)
+        if: matrix.runner != 'windows-latest' && matrix.target != 'aarch64-unknown-linux-gnu'
+        env:
+          DRY4TS_BINARY: ${{ github.workspace }}/dry4ts-${{ matrix.code-target }}
+        run: |
+          chmod +x "dry4ts-${{ matrix.code-target }}"
+          node npm/dry4ts/bin/dry4ts.js --help
+
+      - name: Smoke test artifact (windows)
+        if: matrix.runner == 'windows-latest'
+        env:
+          DRY4TS_BINARY: ${{ github.workspace }}\dry4ts-${{ matrix.code-target }}.exe
+        run: node npm/dry4ts/bin/dry4ts.js --help
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: "dry4ts-${{ matrix.code-target }}*"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: "dry4ts-${{ matrix.code-target }}*"
+          if-no-files-found: error
+
+  publish:
+    name: generate and publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: artifacts
+
+      # Node 24 ships an npm new enough (>= 11.5.1) for OIDC trusted publishing.
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Generate platform packages
+        run: node npm/scripts/generate-packages.mjs artifacts
+
+      # Trusted publishing: npm exchanges this workflow's OIDC token (the
+      # `id-token: write` permission above) for a short-lived, package-scoped
+      # credential at publish time, so no NPM_TOKEN secret is needed. Each
+      # package -- dry4ts and every @dry4ts/* platform package -- must list this
+      # repo and workflow as its trusted publisher in its npm package settings.
+      - name: Publish platform packages then launcher
+        run: |
+          for dir in npm/@dry4ts/*/; do
+            npm publish "$dir" --access public --provenance
+          done
+          npm publish npm/dry4ts --access public --provenance

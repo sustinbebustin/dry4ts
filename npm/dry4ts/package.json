@@ -1,0 +1,32 @@
+{
+  "name": "dry4ts",
+  "version": "0.1.0",
+  "description": "Structural duplicate-code finder for TypeScript and TSX.",
+  "license": "MIT",
+  "author": "sustinbebustin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sustinbebustin/dry4ts.git"
+  },
+  "homepage": "https://github.com/sustinbebustin/dry4ts",
+  "bugs": {
+    "url": "https://github.com/sustinbebustin/dry4ts/issues"
+  },
+  "bin": {
+    "dry4ts": "bin/dry4ts.js"
+  },
+  "files": [
+    "bin/dry4ts.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=16"
+  },
+  "optionalDependencies": {
+    "@dry4ts/linux-x64-gnu": "0.1.0",
+    "@dry4ts/linux-arm64-gnu": "0.1.0",
+    "@dry4ts/darwin-x64": "0.1.0",
+    "@dry4ts/darwin-arm64": "0.1.0",
+    "@dry4ts/win32-x64-msvc": "0.1.0"
+  }
+}

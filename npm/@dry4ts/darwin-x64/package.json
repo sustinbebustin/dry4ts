@@ -1,0 +1,26 @@
+{
+  "name": "@dry4ts/darwin-x64",
+  "version": "0.1.0",
+  "description": "darwin-x64 binary for dry4ts.",
+  "license": "MIT",
+  "author": "sustinbebustin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sustinbebustin/dry4ts.git"
+  },
+  "homepage": "https://github.com/sustinbebustin/dry4ts",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "dry4ts"
+  ],
+  "publishConfig": {
+    "executableFiles": [
+      "dry4ts"
+    ]
+  }
+}
