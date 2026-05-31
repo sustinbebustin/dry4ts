@@ -2,3 +2,7 @@
 node_modules
 npm/@dry4ts/*/dry4ts
 npm/@dry4ts/*/dry4ts.exe
+
+.claude/agent-memory/
+.claude/workflows/
+proptest-regressions/
