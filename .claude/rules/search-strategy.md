@@ -1,8 +1,8 @@
 # Search Strategy — dry4ts Codebase Navigation
 
 Efficient search patterns for the dry4ts Rust crate (a structural duplicate-code
-finder for TypeScript/TSX). The source tree is a flat ten-file `src/`, so most
-questions resolve to a single module.
+finder for TypeScript/TSX). The source tree is a flat `src/`, so most questions
+resolve to a single module.
 
 ## Priority Order
 
@@ -19,9 +19,10 @@ Never use Bash for search (`find`, `grep`, `rg`) — use the dedicated tools.
 src/
 ├── main.rs              -> binary entry; reads argv, calls cli::run, exits with its code
 ├── lib.rs              -> crate root; module wiring and re-exports
-├── cli.rs              -> pub fn run(args: Vec<String>) -> i32; dispatch + exit codes
-├── options.rs          -> Options, Format enum, ParseResult; Options::parse (CLI parse boundary)
-├── duplicate_finder.rs -> find_duplicates(&Options) -> FindResult; walk + pairwise compare driver
+├── cli.rs              -> pub fn run(args: Vec<String>) -> i32; parse argv, load+merge config, dispatch + exit codes
+├── options.rs          -> Options (resolved), Format/ConfigChoice, CliInput, CliResult, ParseResult; parse_cli + resolve (CLI > config > defaults)
+├── config.rs           -> Config (.dry4tsrc.json: partial, camelCase, deny_unknown_fields), ConfigSource, ConfigResult, Config::load (discovery)
+├── duplicate_finder.rs -> find_duplicates(&Options) -> FindResult; ignore-crate walk (build_overrides/validate_ignore_patterns) + pairwise compare driver
 ├── normalizer.rs       -> oxc parse + NormalizerVisitor; source_type_for, CandidateRoot
 ├── normalized_node.rs  -> NormalizedNode; fingerprint() / fingerprints() S-expression hashing
 ├── candidate.rs        -> Candidate, Jaccard score field, Candidate::compare ordering
@@ -40,8 +41,11 @@ Unit tests are co-located in each module under `#[cfg(test)] mod tests`.
 
 ```
 Read file_path="src/options.rs"
-# Options::parse(&[String]) -> ParseResult; Format enum is the parse-boundary
-# that rejects bad --format values. Start here for any flag/validation question.
+# parse_cli(&[String]) -> CliResult builds a partial CliInput; resolve(&Config,
+# &CliInput) merges CLI > config > defaults. Options::parse is the config-free
+# wrapper. parse_format is the shared boundary that rejects bad --format/config
+# format values. Start here for any flag/precedence/validation question;
+# src/config.rs for the .dry4tsrc.json schema and discovery.
 ```
 
 ### "Where is the entry point / exit-code dispatch?"
@@ -107,13 +111,28 @@ Glob pattern="src/*.rs"
 
 ### Adding or changing a CLI flag
 
-1. `src/options.rs` -> add the field to `Options`, handle it in `Options::parse`,
-   and return a `ParseResult::Error(String)` for bad input (errors as values, no panic).
-2. If it selects output shape, extend the `Format` enum so illegal values are
-   rejected at the parse boundary.
-3. `src/cli.rs` -> thread the option through to `duplicate_finder::find_duplicates`.
-4. Add tests in `src/options.rs` `#[cfg(test)] mod tests` and, for behavior,
-   `tests/cli_integration.rs`.
+1. `src/options.rs` -> add an `Option<T>` field to `CliInput`, set it in
+   `parse_cli` (value options set `Some`; return `CliResult::Error(String)` for
+   bad input -- errors as values, no panic), add the field to `Options`, and
+   layer it in `resolve` (CLI > config > default).
+2. If it should also be settable from the config file, add the matching field to
+   `config::Config` (camelCase) and read it in `resolve`. If it selects output
+   shape, extend the `Format` enum so illegal values are rejected at the
+   `parse_format` boundary (shared by CLI and config).
+3. `src/cli.rs` -> the option flows through `resolve` into `Options`; thread it
+   to `duplicate_finder::find_duplicates` (or the exit-code decision).
+4. Update the `USAGE` string, and add tests in `src/options.rs`
+   `#[cfg(test)] mod tests` (precedence) and `tests/cli_integration.rs` (behavior).
+
+### Config loading and precedence
+
+1. `src/config.rs` -> `Config::load(ConfigSource)` is the only fs seam:
+   walk-up discovery, explicit `--config`, or `--no-config`. Parse/IO failures
+   return `ConfigResult::Error`.
+2. `src/options.rs::resolve(&Config, &CliInput)` -> the pure merge. Ignore
+   patterns layer built-ins-first via `builtin_ignores`.
+3. `src/cli.rs` -> builds the `ConfigSource` from the working directory and maps
+   any config/resolve error to exit 2.
 
 ### Debugging duplicate output
 
@@ -142,12 +161,14 @@ Glob pattern="src/*.rs"
 
 ```
 # Confirm a crate is already a dependency before adding (these are the real ones):
-Grep pattern="^oxc_parser\|^oxc_ast\|^thiserror\|^serde\|^proptest" glob="Cargo.toml" output_mode="content"
+Grep pattern="^oxc_parser\|^oxc_ast\|^thiserror\|^serde\|^ignore\|^proptest" glob="Cargo.toml" output_mode="content"
 
-# Guard: no async (single-threaded blocking by design) — these must NOT appear:
-Grep pattern="tokio\|async-std\|futures\|async fn" type="rust"
+# Guard: no async (single-threaded blocking by design) — these must NOT appear.
+# The `ignore` crate is used via its sequential Walk only, never build_parallel:
+Grep pattern="tokio\|async-std\|futures\|async fn\|WalkParallel\|build_parallel" type="rust"
 
-# Guard: error handling is thiserror enums, not anyhow; matching is AST-based, not regex.
-# Neither crate belongs here — these must NOT appear:
+# Guard: error handling is thiserror enums, not anyhow; detection is AST-based,
+# not regex (path globbing via the `ignore` crate is the one allowed exception,
+# and lives behind that crate, not our source). These must NOT appear:
 Grep pattern="anyhow\|use regex\|Regex::new\|lazy_static" type="rust"
 ```

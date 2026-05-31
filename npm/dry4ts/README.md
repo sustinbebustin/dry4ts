@@ -87,13 +87,17 @@ dry4ts [options] [file-or-directory ...]
 Options:
 
 ```text
---threshold N   report pairs scoring at least N (0.0-1.0); default 0.82
---min-lines N   skip candidates shorter than N source lines; default 4
---min-nodes N   skip candidates with fewer than N normalized nodes; default 20
---format F      "text" or "json"; default text
---json          shorthand for --format json
---text          shorthand for --format text
---help, -h      print this help
+--threshold N    report pairs scoring at least N (0.0-1.0); default 0.82
+--min-lines N    skip candidates shorter than N source lines; default 4
+--min-nodes N    skip candidates with fewer than N normalized nodes; default 20
+--format F       "text" or "json"; default text
+--json           shorthand for --format json
+--text           shorthand for --format text
+--ignore GLOB    exclude paths matching GLOB (repeatable; gitignore-style)
+--config PATH    use PATH as the config file (skips discovery)
+--no-config      ignore any .dry4tsrc.json discovery
+--fail-on-found  exit 3 if any duplicate pairs are reported
+--help, -h       print this help
 ```
 
 Examples:
@@ -102,11 +106,36 @@ Examples:
 dry4ts .
 dry4ts src/foo.ts src/bar.ts
 dry4ts --json --threshold 0.9 ./src
+dry4ts --ignore '**/*.test.{ts,tsx}' --fail-on-found ./src
 ```
 
 Every path on the command line feeds into one shared comparison set. A directory
 argument is walked recursively for `.ts`, `.tsx`, `.mts`, and `.cts` files;
-`.git`, `node_modules`, and `dist` are skipped.
+`.git`, `node_modules`, and `dist` are always skipped, plus anything your config
+or `--ignore` excludes. CLI flags override the config file, which overrides the
+built-in defaults.
+
+## Configuration
+
+Commit a `.dry4tsrc.json` (discovered by walking up from the working directory)
+so your `package.json` script and CI stop being flag soup:
+
+```json
+{
+  "threshold": 0.85,
+  "minLines": 6,
+  "minNodes": 24,
+  "ignorePatterns": ["**/*.test.{ts,tsx}", "**/types/database.ts"],
+  "failOnFound": true
+}
+```
+
+Keys mirror the flags (`threshold`, `minLines`, `minNodes`, `format`,
+`ignorePatterns`, `failOnFound`); an unknown key is an error. `ignorePatterns`
+are gitignore-style and exclude-only: a matched file is dropped on its own
+(`**/*.test.ts` keeps its non-test siblings) and a matched directory is pruned.
+dry4ts does not read your `.gitignore` -- excludes are explicit. Use
+`--config PATH` to load an exact file or `--no-config` to disable discovery.
 
 The default text format is meant to be skimmed:
 
@@ -139,10 +168,15 @@ prints `{ "candidates": null }`.
 
 - `0` -- ran successfully (with or without matches); also `--help`.
 - `1` -- a file could not be read, or a directory walk failed.
-- `2` -- a bad argument or parse error (the message and usage go to stderr).
+- `2` -- a bad argument or a configuration error: an unknown flag, a malformed
+  or unreadable config, an unknown `format`, or an invalid ignore glob (the
+  message and usage go to stderr).
+- `3` -- ran successfully **and** reported a duplicate, only under
+  `--fail-on-found` (or `failOnFound`). Off by default.
 
 A file that cannot be parsed is noted on stderr, skipped, and the scan continues
--- still exiting `0`. Exit `1` is reserved for genuine I/O failures.
+-- still exiting `0` (or `3` under `--fail-on-found`). Exit `1` is reserved for
+genuine I/O failures.
 
 ## Under the hood
 

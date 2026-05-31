@@ -19,11 +19,12 @@ Every module carries its own `#[cfg(test)] mod tests` block. Test the module's p
 Module -> what its unit tests pin:
 
 - `candidate.rs` -> `Candidate::compare` ordering (score DESC, then file/line tie-breaks; non-finite scores via `total_cmp`).
-- `duplicate_finder.rs` -> end-to-end `find_duplicates` over temp dirs, directory walking and skip-dirs, line mapping, and the `FindResult` / `ScanFileResult` variants.
+- `config.rs` -> `.dry4tsrc.json` parsing (valid / malformed / unknown-key / fractional int), `deny_unknown_fields`, and `Config::load` discovery (walk-up, explicit, disabled).
+- `duplicate_finder.rs` -> end-to-end `find_duplicates` over temp dirs, the `ignore`-crate walk (built-in dir prune, file-level exclude via `**/*.test.ts`, per-target rooting, explicit-file bypass, malformed-glob rejection), line mapping, and the `FindResult` / `ScanFileResult` variants.
 - `format.rs` -> text and JSON rendering, two-decimal rounding, the empty-case forms.
 - `normalizer.rs` -> AST normalization, candidate-root collection, fingerprint shape.
 - `normalized_node.rs` -> `node_count`, `fingerprint` S-expressions, `fingerprints` dedup.
-- `options.rs` -> argv parsing into `ParseResult::{Ok, Help, Error}`.
+- `options.rs` -> argv parsing (`parse_cli` -> `CliResult`), the `resolve` precedence merge (CLI > config > defaults, per field; ignore layering), and `Options::parse` -> `ParseResult::{Ok, Help, Error}`.
 - `location.rs` -> `line_range` rendering and `overlaps`.
 
 Example: assert on the result variant, never on a panic.
@@ -236,6 +237,45 @@ cargo test
 Use representative TS/TSX source over trivial synthetic snippets. The min-lines and min-nodes filters discard tiny declarations, so a fixture should look like real code worth deduplicating: a function or method with a loop and a branch, a small React component for TSX. Two structurally identical declarations with different identifiers are the canonical positive fixture; the same structure with a genuinely different body is the canonical negative.
 
 NOTE: a fingerprint set is derived purely from structure (kind tags plus sorted operator/modifier markers), so renaming identifiers or changing literal values in a fixture must not change which pairs match. If it does, the normalizer changed -> add a determinism property before tightening the threshold.
+
+## Benchmarks and Measurement
+
+The benchmark suite lives in `benches/` (`pipeline`, `normalize`, `jaccard`),
+all built on the shared `testgen` corpus generators. Reproduction commands are
+below; criterion writes its baseline data under `target/criterion/`.
+
+### Infrastructure facts
+
+- The shared deterministic test generator lives in `pub mod testgen` (i.e.
+  `src/testgen.rs`, declared `pub` in `src/lib.rs`), NOT behind `#[cfg(test)]`.
+  This is intentional: criterion bench binaries are separate compilation units and
+  cannot see `#[cfg(test)]` items; making the module fully public is the only way
+  bench targets can call the corpus generators.
+- Benches are compiled and linted by `cargo clippy --all-targets -- -D warnings`.
+  Any clippy warning in a bench file fails the CI gate. Keep bench files
+  warning-clean, including unused-import and dead-code lints.
+- The peak-memory test is feature-gated behind the `count-alloc` feature and
+  marked `#[ignore]`. Stress tests are also `#[ignore]`. Neither runs under the
+  plain `cargo test` CI gate. They are on-demand only.
+
+### Commands
+
+Run the criterion benchmarks (reduced sampling, under two minutes):
+
+```bash
+cargo bench --bench pipeline  -- --warm-up-time 1 --measurement-time 2
+cargo bench --bench normalize -- --warm-up-time 1 --measurement-time 2
+cargo bench --bench jaccard   -- --warm-up-time 1 --measurement-time 2
+```
+
+Run the peak-RSS and stress tests on demand:
+
+```bash
+cargo test --features count-alloc -- --ignored peak_rss --nocapture
+```
+
+Plain `cargo test` (the CI gate) does NOT run harness=false bench targets. Never
+add `--benches` to the CI test step.
 
 ## Anti-Patterns
 

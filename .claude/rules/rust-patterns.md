@@ -12,22 +12,32 @@ runs user commands, and never wraps an external tool.
 These override general Rust conventions:
 
 1. **No async** — Zero `tokio`, `async-std`, `futures`. dry4ts is single-threaded
-   blocking I/O by design. Async buys nothing here and complicates the call graph.
+   blocking I/O by design. The directory walk uses the `ignore` crate through its
+   sequential `Walk` (`WalkBuilder::build`), never `WalkParallel`/`build_parallel`.
+   Async buys nothing here and complicates the call graph.
 2. **Errors as values** — Expected failures are returned, never thrown. Use the
-   domain result enums (`options::ParseResult`, `duplicate_finder::FindResult`),
+   domain result enums (`options::ParseResult`/`CliResult`, `config::ConfigResult`,
+   `options::resolve`'s `Result<Options, String>`, `duplicate_finder::FindResult`),
    not panics. No `anyhow`, no `.context()?`. `panic!`/`unwrap()`/`expect()` only
    for genuine programming errors that cannot occur on a valid input.
 3. **Make illegal states unrepresentable** — Validate at the boundary, then carry
-   a type that cannot hold a bad value. `Options::parse` rejects an unknown
-   `--format` and only ever constructs the closed `Format` enum, so downstream
-   code never matches an "impossible" format.
+   a type that cannot hold a bad value. `parse_format` rejects an unknown
+   `--format` (and the config `format` string) and only ever constructs the
+   closed `Format` enum. Argv parses into a partial `CliInput` (`Option` per
+   field) and `config::Config` holds pre-validation primitives; the pure
+   `resolve` merge is the one place that produces a concrete, validated
+   `Options`. Ignore patterns are **exclude-only**: `validate_ignore_pattern`
+   rejects a leading `!`, so built-in ignores can never be un-ignored and the
+   engine `!`-prefix stays internal to `build_overrides`.
 4. **Never panic on untrusted TS** — A malformed or hostile source file must
    surface as `FindResult::ParseError { file, message }`, not a panic. Parsing
    untrusted TS without crashing is part of the threat surface, alongside
    directory-walk path handling and resource use on huge inputs.
 5. **Exit codes come from `cli::run`** — `cli::run` returns the process exit code
-   for dry4ts's own outcome (0 success/help, 1 find/parse/walk error, 2 argv parse
-   error). There is no wrapped command whose exit code is passed through.
+   for dry4ts's own outcome: 0 success/help, 1 find/parse/walk error, 2 bad
+   argument OR config error (malformed/missing config, unknown format, bad ignore
+   glob), 3 ran fine but reported duplicates under `--fail-on-found` (opt-in,
+   else 0). There is no wrapped command whose exit code is passed through.
 
 ## Error Handling — Errors as Values via Enums
 
@@ -262,7 +272,7 @@ impl ScanConfig {
 ## Module Structure — Flat, Centered on a Primary Type
 
 The source tree is flat (`src/candidate.rs`, `src/normalized_node.rs`,
-`src/location.rs`, `src/options.rs`, `src/normalizer.rs`,
+`src/location.rs`, `src/options.rs`, `src/config.rs`, `src/normalizer.rs`,
 `src/duplicate_finder.rs`, `src/format.rs`, `src/cli.rs`, `src/lib.rs`,
 `src/main.rs`). A module centered on a primary domain type exports that type and
 attaches its constructors and operations via `impl`, with co-located tests.
