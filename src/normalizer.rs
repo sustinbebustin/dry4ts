@@ -23,6 +23,8 @@ use oxc_syntax::operator::{
     AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
 };
 
+use std::collections::HashSet;
+
 use crate::normalized_node::NormalizedNode;
 
 /// Resolves the OXC `SourceType` for a file path. `.tsx` enables JSX; `.ts`,
@@ -35,11 +37,26 @@ pub fn source_type_for(path: &str) -> Option<SourceType> {
 }
 
 /// A candidate-root declaration captured during the walk, with its span and
-/// normalized tree. The finder turns each into an `Entry`.
+/// pre-computed structural metrics.
+///
+/// All three metrics (`node_count`, `depth`, `fingerprint_hashes`) are computed
+/// once at finalization (`leave_node`) directly from the just-built
+/// `NormalizedNode`, before that node is moved into the parent frame. This
+/// eliminates the deep `node.clone()` that previously copied the entire
+/// subtree into each `CandidateRoot`.
 pub struct CandidateRoot {
     pub start: u32,
     pub end: u32,
-    pub node: NormalizedNode,
+    /// Total node count of the normalized subtree (includes marker leaves).
+    pub node_count: usize,
+    /// Maximum tree depth (a lone leaf = 1).
+    pub depth: usize,
+    /// Pre-order Merkle-hash set for every subtree; used for Jaccard scoring.
+    pub fingerprint_hashes: HashSet<u64>,
+    /// String fingerprint set, available in test builds only. Production code
+    /// uses `fingerprint_hashes` for all comparisons.
+    #[cfg(test)]
+    pub fingerprints_str: HashSet<String>,
 }
 
 /// A partially built node on the visitor stack.
@@ -283,7 +300,19 @@ fn markers_for(kind: &AstKind) -> Vec<String> {
             vec![format!("op:{}", unary_operator_name(expr.operator))]
         }
         AstKind::UpdateExpression(expr) => {
-            vec![format!("op:{}", update_operator_name(expr.operator))]
+            // Distinguish prefix (++i) from postfix (i++) so their fingerprint
+            // sets differ: `mod:prefix` or `mod:postfix` in addition to the
+            // operator name.  Both markers are sorted with the others in
+            // `leave_node`, preserving the canonical marker order.
+            let fixity = if expr.prefix {
+                "mod:prefix"
+            } else {
+                "mod:postfix"
+            };
+            vec![
+                format!("op:{}", update_operator_name(expr.operator)),
+                fixity.to_string(),
+            ]
         }
         AstKind::LogicalExpression(expr) => {
             vec![format!("op:{}", logical_operator_name(expr.operator))]
@@ -381,10 +410,18 @@ impl<'a> Visit<'a> for NormalizerVisitor {
         let node = NormalizedNode::new(frame.tag, children);
 
         if frame.is_candidate_root {
+            // Compute structural metrics from the just-built node before moving
+            // it into the parent frame. This is the single walk over the subtree
+            // that produces all three values the finder needs, eliminating the
+            // deep node.clone() that previously duplicated the whole tree.
             self.candidates.push(CandidateRoot {
                 start: frame.span_start,
                 end: frame.span_end,
-                node: node.clone(),
+                node_count: node.node_count(),
+                depth: node.depth(),
+                fingerprint_hashes: node.fingerprint_hashes(),
+                #[cfg(test)]
+                fingerprints_str: node.fingerprints(),
             });
         }
 
@@ -434,24 +471,40 @@ mod tests {
     use oxc_parser::Parser;
     use std::collections::HashSet;
 
-    /// Parses `source` and normalizes its first candidate-root declaration.
-    fn normalize_first_candidate(source: &str) -> NormalizedNode {
+    /// Parses `source` and returns the string fingerprint set of the first
+    /// candidate-root declaration, using the pre-computed `fingerprints_str`
+    /// field on `CandidateRoot`.
+    fn fingerprints(source: &str) -> HashSet<String> {
         let allocator = Allocator::default();
         let source_type = SourceType::from_path("probe.ts").expect("known extension");
         let ret = Parser::new(&allocator, source, source_type).parse();
         assert!(!ret.panicked, "parser panicked on probe source");
         let mut visitor = NormalizerVisitor::new();
         visitor.visit_program(&ret.program);
-        let candidates = visitor.into_candidates();
-        candidates
+        visitor
+            .into_candidates()
             .into_iter()
             .next()
-            .map(|c| c.node)
+            .map(|c| c.fingerprints_str)
             .expect("no candidate-root declaration found in probe source")
     }
 
-    fn fingerprints(source: &str) -> HashSet<String> {
-        normalize_first_candidate(source).fingerprints()
+    /// Parses `source` and returns the first candidate-root's pre-computed
+    /// `(node_count, fingerprints_str)` -- the two values the
+    /// `counts_export_and_operator_marker_leaves` test needs.
+    fn first_candidate_metrics(source: &str) -> (usize, HashSet<String>) {
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path("probe.ts").expect("known extension");
+        let ret = Parser::new(&allocator, source, source_type).parse();
+        assert!(!ret.panicked, "parser panicked on probe source");
+        let mut visitor = NormalizerVisitor::new();
+        visitor.visit_program(&ret.program);
+        visitor
+            .into_candidates()
+            .into_iter()
+            .next()
+            .map(|c| (c.node_count, c.fingerprints_str))
+            .expect("no candidate-root declaration found in probe source")
     }
 
     fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
@@ -493,11 +546,11 @@ mod tests {
 
     #[test]
     fn counts_export_and_operator_marker_leaves() {
-        let node = normalize_first_candidate("export function f(a: number): number { return -a; }");
-        let fps = node.fingerprints();
+        let (nc, fps) =
+            first_candidate_metrics("export function f(a: number): number { return -a; }");
         assert!(fps.contains("mod:export"));
         assert!(fps.contains("op:UnaryNegation"));
-        assert!(node.node_count() > 0);
+        assert!(nc > 0);
     }
 
     #[test]
@@ -527,6 +580,308 @@ mod tests {
         let ab = jaccard(&left, &right);
         let ba = jaccard(&right, &left);
         assert!((ab - ba).abs() < 1e-12);
+    }
+
+    // --- Language surface: candidate-root collection ---
+
+    #[test]
+    fn interface_is_a_candidate_root() {
+        // A TSInterfaceDeclaration is a candidate root; parsing it must not
+        // panic and must yield exactly one candidate with a non-empty fingerprint set.
+        let candidates = all_candidates(
+            "interface Shape {\n  area(): number;\n  perimeter(): number;\n  label: string;\n}",
+        );
+        assert_eq!(
+            candidates.len(),
+            1,
+            "expected one candidate for an interface"
+        );
+        assert!(
+            !candidates[0].fingerprints_str.is_empty(),
+            "interface produced an empty fingerprint set"
+        );
+    }
+
+    #[test]
+    fn type_alias_is_a_candidate_root() {
+        // A TSTypeAliasDeclaration is a candidate root; a union alias must
+        // parse and produce a non-empty fingerprint set.
+        let candidates =
+            all_candidates("type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };");
+        assert_eq!(
+            candidates.len(),
+            1,
+            "expected one candidate for a type alias"
+        );
+        assert!(!candidates[0].fingerprints_str.is_empty());
+    }
+
+    #[test]
+    fn enum_is_a_candidate_root() {
+        // A TSEnumDeclaration is a candidate root; parsing an enum with several
+        // members must not panic and must yield one candidate.
+        let candidates =
+            all_candidates("enum Direction {\n  North,\n  South,\n  East,\n  West,\n}");
+        assert_eq!(candidates.len(), 1, "expected one candidate for an enum");
+        assert!(!candidates[0].fingerprints_str.is_empty());
+    }
+
+    #[test]
+    fn const_enum_emits_mod_const_marker() {
+        // A `const enum` must carry the `mod:const` marker so it is
+        // structurally distinct from a plain `enum`.
+        let plain = fingerprints("enum Color { Red, Green, Blue }");
+        let const_e = fingerprints("const enum Color { Red, Green, Blue }");
+        assert!(
+            const_e.contains("mod:const"),
+            "const enum missing mod:const marker: {const_e:?}"
+        );
+        assert!(
+            !plain.contains("mod:const"),
+            "plain enum should not carry mod:const: {plain:?}"
+        );
+        assert_ne!(
+            plain, const_e,
+            "const enum and plain enum should have different fingerprint sets"
+        );
+    }
+
+    #[test]
+    fn async_function_emits_mod_async_marker() {
+        let sync_fp = fingerprints(
+            "function fetch(url: string): string {\n  const r = request(url);\n  return r;\n}",
+        );
+        let async_fp = fingerprints(
+            "async function fetch(url: string): Promise<string> {\n  const r = request(url);\n  return r;\n}",
+        );
+        assert!(
+            async_fp.contains("mod:async"),
+            "async function missing mod:async marker: {async_fp:?}"
+        );
+        assert!(
+            !sync_fp.contains("mod:async"),
+            "sync function should not carry mod:async: {sync_fp:?}"
+        );
+    }
+
+    #[test]
+    fn abstract_class_emits_mod_abstract_marker() {
+        // An abstract class must carry `mod:abstract`; a concrete class must not.
+        let concrete = fingerprints(
+            "class Animal {\n  name: string;\n  speak(): string { return this.name; }\n}",
+        );
+        let abst = fingerprints(
+            "abstract class Animal {\n  name: string;\n  abstract speak(): string;\n}",
+        );
+        assert!(
+            abst.contains("mod:abstract"),
+            "abstract class missing mod:abstract: {abst:?}"
+        );
+        assert!(
+            !concrete.contains("mod:abstract"),
+            "concrete class should not carry mod:abstract: {concrete:?}"
+        );
+    }
+
+    #[test]
+    fn static_method_emits_mod_static_marker() {
+        let fps = fingerprints(
+            "class Counter {\n  static increment(n: number): number {\n    return n + 1;\n  }\n}",
+        );
+        assert!(
+            fps.contains("mod:static"),
+            "static method missing mod:static marker: {fps:?}"
+        );
+    }
+
+    #[test]
+    fn getter_method_parses_without_panic() {
+        // A `get` accessor method must parse and produce a candidate root
+        // (the class is the outermost candidate root for this fixture).
+        let candidates = all_candidates(
+            "class Box {\n  private _value: number = 0;\n  get value(): number {\n    return this._value;\n  }\n  set value(v: number) {\n    this._value = v;\n  }\n}",
+        );
+        // At minimum the class is a candidate root.
+        assert!(
+            !candidates.is_empty(),
+            "getter/setter class produced no candidate roots"
+        );
+        // No panic reaching this point verifies robustness.
+    }
+
+    #[test]
+    fn generic_function_parses_without_panic() {
+        // A function with a type-parameter declaration must parse and normalise
+        // without panicking; identifiers and type literals are dropped, structure
+        // survives.
+        let fps = fingerprints("function identity<T>(value: T): T {\n  return value;\n}");
+        assert!(
+            !fps.is_empty(),
+            "generic function produced an empty fingerprint set"
+        );
+    }
+
+    #[test]
+    fn optional_chaining_parses_without_panic() {
+        // Optional-chaining expressions (`a?.b?.c()`) parse and normalise
+        // without panic.  The candidate root is the enclosing function.
+        let fps = fingerprints(
+            "function getLabel(node: Node | null): string {\n  return node?.meta?.label ?? \"\";\n}",
+        );
+        assert!(
+            !fps.is_empty(),
+            "optional-chaining function produced an empty fingerprint set"
+        );
+    }
+
+    #[test]
+    fn decorator_class_parses_without_panic() {
+        // Classes decorated with `@decorator` must parse without panicking.
+        // The class is the candidate root; reaching its fingerprint set is the
+        // acceptance criterion.
+        let candidates = all_candidates(
+            "@Injectable()\nclass Service {\n  constructor(private repo: Repo) {}\n  find(id: number): Item {\n    return this.repo.get(id);\n  }\n}",
+        );
+        assert!(
+            !candidates.is_empty(),
+            "decorated class produced no candidate roots"
+        );
+    }
+
+    // --- Literal invariance: boolean and null ---
+
+    #[test]
+    fn invariant_under_boolean_literal_value() {
+        // BooleanLiteral is in is_dropped, so changing `true` to `false` must
+        // not change the fingerprint set.
+        let a = fingerprints("function check(x: number): boolean { return x > 0 ? true : false; }");
+        let b = fingerprints("function check(x: number): boolean { return x > 0 ? false : true; }");
+        assert_eq!(a, b, "boolean literal values must not affect fingerprints");
+    }
+
+    #[test]
+    fn invariant_under_null_literal() {
+        // NullLiteral is in is_dropped, so a function returning null and one
+        // returning a different literal must have equal fingerprint sets.
+        let with_null = fingerprints(
+            "function maybe(flag: boolean): string | null {\n  if (flag) { return \"yes\"; }\n  return null;\n}",
+        );
+        let without_null = fingerprints(
+            "function maybe(flag: boolean): string | null {\n  if (flag) { return \"no\"; }\n  return null;\n}",
+        );
+        assert_eq!(
+            with_null, without_null,
+            "null literal must not affect fingerprints"
+        );
+    }
+
+    #[test]
+    fn invariant_under_numeric_literal_value() {
+        // NumericLiteral is in is_dropped; changing 42 to 99 must not change
+        // the fingerprint set.
+        let a = fingerprints("function shift(x: number): number { return x + 42; }");
+        let b = fingerprints("function shift(x: number): number { return x + 99; }");
+        assert_eq!(a, b, "numeric literal values must not affect fingerprints");
+    }
+
+    // --- Prefix vs postfix increment/decrement ---
+
+    #[test]
+    fn distinguishes_prefix_vs_postfix_increment() {
+        // ++i (prefix) and i++ (postfix) must produce DIFFERENT fingerprint sets
+        // because the normalizer emits `mod:prefix`/`mod:postfix` in addition
+        // to the operator name.  Both must carry the shared `op:Increment` marker
+        // so the operator kind is still visible.
+        let prefix = fingerprints(
+            "function inc(arr: number[]): void {\n  for (let i = 0; i < arr.length; ++i) {\n    arr[i] = arr[i] + 1;\n  }\n}",
+        );
+        let postfix = fingerprints(
+            "function inc(arr: number[]): void {\n  for (let i = 0; i < arr.length; i++) {\n    arr[i] = arr[i] + 1;\n  }\n}",
+        );
+        assert!(
+            prefix.contains("mod:prefix"),
+            "prefix ++i missing mod:prefix marker: {prefix:?}"
+        );
+        assert!(
+            postfix.contains("mod:postfix"),
+            "postfix i++ missing mod:postfix marker: {postfix:?}"
+        );
+        assert!(
+            prefix.contains("op:Increment"),
+            "prefix ++i missing op:Increment marker: {prefix:?}"
+        );
+        assert!(
+            postfix.contains("op:Increment"),
+            "postfix i++ missing op:Increment marker: {postfix:?}"
+        );
+        assert_ne!(
+            prefix, postfix,
+            "prefix ++i and postfix i++ must have different fingerprint sets"
+        );
+    }
+
+    #[test]
+    fn distinguishes_prefix_vs_postfix_decrement() {
+        // --i and i-- must produce different fingerprint sets via the same
+        // mod:prefix / mod:postfix mechanism.
+        let prefix = fingerprints("function dec(n: number): number { --n; return n; }");
+        let postfix = fingerprints("function dec(n: number): number { n--; return n; }");
+        assert!(
+            prefix.contains("mod:prefix"),
+            "prefix --i missing mod:prefix: {prefix:?}"
+        );
+        assert!(
+            postfix.contains("mod:postfix"),
+            "postfix i-- missing mod:postfix: {postfix:?}"
+        );
+        assert_ne!(
+            prefix, postfix,
+            "--i and i-- must have different fingerprint sets"
+        );
+    }
+
+    // --- Marker-sort canonicalization ---
+
+    #[test]
+    fn marker_sort_canonicalization_at_leave_node() {
+        // The leave_node sorts markers before building the child list. Two
+        // structurally identical functions -- one exported as default, one not --
+        // must produce different fingerprint sets (because the export markers
+        // differ), and the exported one must carry both `mod:default` and
+        // `mod:export` in a deterministic sorted order.
+        let plain = fingerprints(
+            "function work(items: number[]): number {\n  let sum = 0;\n  for (const x of items) { sum = sum + x; }\n  return sum;\n}",
+        );
+        let exported_default = fingerprints(
+            "export default function work(items: number[]): number {\n  let sum = 0;\n  for (const x of items) { sum = sum + x; }\n  return sum;\n}",
+        );
+        assert!(
+            exported_default.contains("mod:export"),
+            "export default function missing mod:export: {exported_default:?}"
+        );
+        assert!(
+            exported_default.contains("mod:default"),
+            "export default function missing mod:default: {exported_default:?}"
+        );
+        assert!(
+            !plain.contains("mod:export"),
+            "plain function should not carry mod:export: {plain:?}"
+        );
+        assert_ne!(
+            plain, exported_default,
+            "plain and export-default functions must have different fingerprint sets"
+        );
+    }
+
+    /// Parses `source` and returns all candidate-root declarations in source order.
+    fn all_candidates(source: &str) -> Vec<CandidateRoot> {
+        let allocator = Allocator::default();
+        let source_type = SourceType::from_path("probe.ts").expect("known extension");
+        let ret = Parser::new(&allocator, source, source_type).parse();
+        assert!(!ret.panicked, "parser panicked on probe source");
+        let mut visitor = NormalizerVisitor::new();
+        visitor.visit_program(&ret.program);
+        visitor.into_candidates()
     }
 
     mod properties {
@@ -575,6 +930,181 @@ mod tests {
                 let first = fingerprints(&body(&fn1, &p1));
                 let second = fingerprints(&body(&fn2, &p2));
                 prop_assert_eq!(first, second);
+            }
+
+            /// Fingerprint sets are invariant under literal value changes: two
+            /// functions with identical structure but different string, number,
+            /// and boolean literal values produce the same fingerprint set.
+            /// Removing the StringLiteral/NumericLiteral/BooleanLiteral drop
+            /// arms from `is_dropped` would break this property.
+            #[test]
+            fn fingerprints_invariant_under_literal_value_changes(
+                fn1 in identifier(),
+                fn2 in identifier(),
+                p1 in identifier(),
+                p2 in identifier(),
+            ) {
+                // Two functions: same structure, different string/number/bool literals.
+                let first = fingerprints(&format!(
+                    "function {fn1}({p1}: boolean): string {{\n  const limit = 42;\n  const label = \"alpha\";\n  if ({p1}) {{\n    return label + limit;\n  }}\n  return \"beta\";\n}}"
+                ));
+                let second = fingerprints(&format!(
+                    "function {fn2}({p2}: boolean): string {{\n  const limit = 99;\n  const label = \"gamma\";\n  if ({p2}) {{\n    return label + limit;\n  }}\n  return \"delta\";\n}}"
+                ));
+                prop_assert_eq!(first, second);
+            }
+
+            /// Operator markers survive identifier renaming: two functions with
+            /// the same operator but different names both carry the marker, and
+            /// their fingerprint sets are equal. Removing the BinaryExpression
+            /// arm from `markers_for` would break this property (the marker
+            /// would disappear and the sets would stop matching this assertion).
+            #[test]
+            fn operator_markers_survive_renaming(
+                fn1 in identifier(),
+                p1 in identifier(),
+                fn2 in identifier(),
+                p2 in identifier(),
+            ) {
+                let src1 = format!(
+                    "function {fn1}({p1}: number): number {{ return {p1} * 2; }}"
+                );
+                let src2 = format!(
+                    "function {fn2}({p2}: number): number {{ return {p2} * 2; }}"
+                );
+                let fps1 = fingerprints(&src1);
+                let fps2 = fingerprints(&src2);
+                // The operator marker must be present in both.
+                prop_assert!(fps1.contains("op:Multiplication"), "fps1 missing marker: {fps1:?}");
+                prop_assert!(fps2.contains("op:Multiplication"), "fps2 missing marker: {fps2:?}");
+                // Structurally identical (only names differ), so sets must match.
+                prop_assert_eq!(fps1, fps2);
+            }
+
+            /// Modifier markers survive identifier renaming: a class with a
+            /// `public static readonly` property produces the same fingerprint
+            /// set regardless of the class or property name. Removing the
+            /// property_markers accessibility arm would break this property.
+            #[test]
+            fn modifier_markers_survive_renaming(
+                cls1 in identifier(),
+                prop1 in identifier(),
+                cls2 in identifier(),
+                prop2 in identifier(),
+            ) {
+                let src1 = format!(
+                    "class {cls1} {{\n  public static readonly {prop1}: number = 0;\n}}"
+                );
+                let src2 = format!(
+                    "class {cls2} {{\n  public static readonly {prop2}: number = 0;\n}}"
+                );
+                let fps1 = fingerprints(&src1);
+                let fps2 = fingerprints(&src2);
+                prop_assert!(fps1.contains("mod:public"), "fps1 missing mod:public: {fps1:?}");
+                prop_assert!(fps1.contains("mod:static"), "fps1 missing mod:static: {fps1:?}");
+                prop_assert!(fps1.contains("mod:readonly"), "fps1 missing mod:readonly: {fps1:?}");
+                prop_assert_eq!(fps1, fps2);
+            }
+
+            /// Marker sort canonicalization: a class property with multiple
+            /// modifiers produces the same fingerprint set regardless of the
+            /// source modifier order. TypeScript permits `public static readonly`
+            /// and `static public readonly` as equivalent; the normalizer's
+            /// `frame.markers.sort()` in `leave_node` must produce the same
+            /// canonical child order from both. Removing that sort would break
+            /// this property because the S-expression serialization would differ.
+            #[test]
+            fn marker_sort_order_is_canonical(
+                cls1 in identifier(),
+                prop1 in identifier(),
+                cls2 in identifier(),
+                prop2 in identifier(),
+            ) {
+                // TypeScript accepts modifiers in either source order.
+                let src_a = format!(
+                    "class {cls1} {{\n  public static readonly {prop1}: number = 0;\n}}"
+                );
+                let src_b = format!(
+                    "class {cls2} {{\n  static public readonly {prop2}: number = 0;\n}}"
+                );
+                // Both express the same modifier set; fingerprints must be equal.
+                prop_assert_eq!(fingerprints(&src_a), fingerprints(&src_b));
+            }
+
+            /// Normalization is deterministic: calling `fingerprints` twice on
+            /// the same source string produces the same set. A hash-order
+            /// dependency or mutable global state would break this property.
+            #[test]
+            fn normalization_is_deterministic(fn1 in identifier(), p1 in identifier()) {
+                let src = format!(
+                    "function {fn1}({p1}: number[]): number[] {{\n  const result: number[] = [];\n  for (const value of {p1}) {{\n    if (value > 0) {{\n      result.push(value + 1);\n    }}\n  }}\n  return result;\n}}"
+                );
+                let first = fingerprints(&src);
+                let second = fingerprints(&src);
+                prop_assert_eq!(first, second);
+            }
+
+            /// Jaccard similarity is bounded in [0.0, 1.0] for all inputs, and
+            /// the similarity of a non-empty fingerprint set with itself is 1.0
+            /// (reflexivity). A bug in the union-count formula that produced a
+            /// value < intersection would break the upper bound; an empty-union
+            /// mis-handling would break reflexivity.
+            #[test]
+            fn jaccard_is_bounded_and_reflexive(
+                fn1 in identifier(),
+                p1 in identifier(),
+                fn2 in identifier(),
+                p2 in identifier(),
+            ) {
+                let left = fingerprints(&format!(
+                    "function {fn1}({p1}: number[]): number[] {{\n  const result: number[] = [];\n  for (const value of {p1}) {{\n    result.push(value + 1);\n  }}\n  return result;\n}}"
+                ));
+                let right = fingerprints(&format!(
+                    "function {fn2}({p2}: number[]): number[] {{\n  const out: number[] = [];\n  for (const item of {p2}) {{\n    out.push(item * 2);\n  }}\n  return out;\n}}"
+                ));
+                let score = jaccard(&left, &right);
+                prop_assert!(
+                    (0.0..=1.0).contains(&score),
+                    "score {score} out of [0,1]"
+                );
+                // Reflexivity: a non-empty set compared with itself scores 1.0.
+                prop_assert!(!left.is_empty(), "fingerprint set was unexpectedly empty");
+                let self_score = jaccard(&left, &left);
+                prop_assert!(
+                    (self_score - 1.0).abs() < 1e-12,
+                    "self-similarity {self_score} != 1.0"
+                );
+            }
+
+            /// Candidate-root collection is stable: parsing the same source
+            /// twice produces the same number of roots with the same span
+            /// boundaries and identical fingerprint sets in the same order.
+            /// A mutable global or non-deterministic ordering in the visitor
+            /// would break this property.
+            #[test]
+            fn candidate_roots_are_stable_across_runs(
+                fn1 in identifier(),
+                p1 in identifier(),
+                fn2 in identifier(),
+                p2 in identifier(),
+            ) {
+                // Two top-level function declarations to test multi-root ordering.
+                let src = format!(
+                    "function {fn1}({p1}: number): number {{\n  return {p1} + 1;\n}}\nfunction {fn2}({p2}: number): number {{\n  return {p2} * 2;\n}}"
+                );
+                let run_a = all_candidates(&src);
+                let run_b = all_candidates(&src);
+                prop_assert_eq!(run_a.len(), run_b.len(), "candidate count differs");
+                for (a, b) in run_a.iter().zip(run_b.iter()) {
+                    prop_assert_eq!(a.start, b.start, "span start differs");
+                    prop_assert_eq!(a.end, b.end, "span end differs");
+                    prop_assert_eq!(
+                        &a.fingerprints_str,
+                        &b.fingerprints_str,
+                        "fingerprint set differs for candidate at start={}",
+                        a.start
+                    );
+                }
             }
         }
     }

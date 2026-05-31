@@ -14,6 +14,7 @@ name = "dry4ts"
 path = "src/main.rs"
 
 [dependencies]
+ignore = "0.4.23"
 oxc_allocator = "0.133.0"
 oxc_ast = "0.133.0"
 oxc_ast_visit = "0.133.0"
@@ -26,6 +27,9 @@ thiserror = "2.0.18"
 
 [dev-dependencies]
 proptest = "1.11.0"
+
+[features]
+count-alloc = []
 
 [profile.release]
 strip = "symbols"

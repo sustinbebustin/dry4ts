@@ -9,9 +9,11 @@
 
 pub mod candidate;
 pub mod cli;
+pub mod config;
 pub mod duplicate_finder;
 pub mod format;
 pub mod location;
 pub mod normalized_node;
 pub mod normalizer;
 pub mod options;
+pub mod testgen;
