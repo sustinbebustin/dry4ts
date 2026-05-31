@@ -131,7 +131,23 @@ jobs:
       # repo and workflow as its trusted publisher in its npm package settings.
       - name: Publish platform packages then launcher
         run: |
-          for dir in npm/@dry4ts/*/; do
-            npm publish "$dir" --access public --provenance
+          # Publish a package only if that exact version isn't already on the
+          # registry, so a re-run skips what's done instead of aborting on it.
+          # Each path is prefixed with ./ so npm always treats it as a local
+          # folder, never as an `owner/repo` GitHub shorthand -- a bare
+          # `npm publish npm/dry4ts` is read as the repo github.com/npm/dry4ts
+          # and fails trying to git-clone it.
+          publish() {
+            local dir="$1" name version
+            name=$(node -p "require('./$dir/package.json').name")
+            version=$(node -p "require('./$dir/package.json').version")
+            if npm view "$name@$version" version >/dev/null 2>&1; then
+              echo "$name@$version already published; skipping"
+            else
+              npm publish "./$dir" --access public --provenance
+            fi
+          }
+          for dir in npm/@dry4ts/*; do
+            publish "$dir"
           done
-          npm publish npm/dry4ts --access public --provenance
+          publish npm/dry4ts
