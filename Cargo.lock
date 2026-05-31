@@ -256,7 +256,7 @@ checksum = "fd8e701084c37e7ef62d3f9e453b618130cbc0ef3573847785952a3ac3f746bf"
 
 [[package]]
 name = "dry4ts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "ignore",
